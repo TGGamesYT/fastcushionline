@@ -46,6 +46,7 @@ if [ -z "${DISPLAY:-}" ]; then
 fi
 export SDL_VIDEO_FORCE_EGL=1
 export FCLTEST_ONLY="${1:-}"
+# FCLTEST_WORLD=real runs trips through real biomes of a generated world (FCLTEST_SEED to pick one).
 
 rm -f run/fcltest-results.txt
 ./gradlew runClient --console=plain -q > run/fcltest-game.log 2>&1 || true

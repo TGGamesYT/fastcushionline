@@ -113,7 +113,16 @@ public final class CushionTravelManager {
 	// staircase up a mountain spreads vertically, so it doesn't count). Piling
 	// cushions into one spot means we're stuck there, not travelling.
 	private final List<Vec3> placedThisTrip = new ArrayList<>();
-	private static final int DENSITY_MAX = 3;
+	/** Cushions the client could see when the current plan was made. */
+	private final java.util.Set<java.util.UUID> planKnown = new java.util.HashSet<>();
+	// The route search in progress (spread over ticks), and whether we're waiting on it.
+	private CushionPathfinder.Search activeSearch = null;
+	private boolean searchCanPlace = false;
+	private boolean searching = false;
+	private static final long SEARCH_SLICE_NANOS = 30_000_000L;
+	private static final long SEARCH_TOTAL_NANOS = 1_500_000_000L;
+	// Chunks seen loaded during this trip (see CushionPathfinder.Search).
+	private final java.util.Set<Long> seenChunks = new java.util.HashSet<>();
 	// Logs planning timings when the FCL_DEBUG environment variable is set.
 	private static final boolean DEBUG = System.getenv("FCL_DEBUG") != null;
 
@@ -483,6 +492,9 @@ public final class CushionTravelManager {
 	 * Greedy line-reuse is only a fallback when the planner has nothing.
 	 */
 	private void advanceTarget(LocalPlayer player, Level level, Cushion current, Vec3 cur, double range) {
+		if (ticks % 20 == 0) {
+			recordSeenChunks(level, cur);
+		}
 		double d = horizDist(cur, targetX, targetZ);
 		if (d <= ARRIVE_DIST) {
 			stop("arrived at target");
@@ -505,6 +517,10 @@ public final class CushionTravelManager {
 			}
 			plannedPath = null; // couldn't act on this node — replan next tick
 			return;
+		}
+
+		if (searching) {
+			return; // still searching (a slice per tick): wait seated
 		}
 
 		// The planner found nothing: as a last resort, ride any reachable existing
@@ -588,12 +604,33 @@ public final class CushionTravelManager {
 		if (plannedPath != null && pathCursor < plannedPath.size()) {
 			Vec3 node = plannedPath.get(pathCursor);
 			if (CushionNav.mountReachable(eye, node, range)) {
-				return skipAheadAlongExisting(level, eye, range);
+				Vec3 next = skipAheadAlongExisting(level, eye, range);
+				// About to build: if cushions came into view since planning (an existing
+				// line further on is only sent to the client once you get near it),
+				// re-plan so it's used instead of building beside it.
+				if (CushionNav.cushionAt(level, next, MOUNT_MATCH_EPS) == null && newCushionsInView(level, cur)) {
+					trace("new cushions in view -> re-plan");
+				} else {
+					return next;
+				}
 			}
 		}
-		long t0 = System.nanoTime();
-		List<Vec3> path = CushionPathfinder.plan(level, cur, eyeOffset, targetX, targetZ, range, blockRange,
-				canBridge, canPlace, deadEnds);
+		// Search in slices of a few ms per tick (seated, waiting) rather than one long
+		// stall, so rough terrain gets a thorough search without freezing the game.
+		if (activeSearch == null || activeSearch.start().distanceToSqr(cur) > 0.01 || searchCanPlace != canPlace) {
+			recordSeenChunks(level, cur);
+			activeSearch = new CushionPathfinder.Search(level, cur, eyeOffset, targetX, targetZ, range, blockRange,
+					canBridge, canPlace, deadEnds, placedThisTrip, seenChunks);
+			searchCanPlace = canPlace;
+		}
+		CushionPathfinder.Search search = activeSearch;
+		if (!search.run(SEARCH_SLICE_NANOS) && search.nanosUsed() < SEARCH_TOTAL_NANOS) {
+			searching = true;
+			return null; // keep searching next tick
+		}
+		searching = false;
+		activeSearch = null;
+		List<Vec3> path = search.result(true);
 		if (DEBUG) {
 			StringBuilder nodes = new StringBuilder();
 			if (path != null) {
@@ -603,8 +640,12 @@ public final class CushionTravelManager {
 				Vec3 end = path.get(path.size() - 1);
 				nodes.append(String.format(java.util.Locale.ROOT, " ... end (%.1f,%.1f,%.1f)", end.x, end.y, end.z));
 			}
-			trace("plan from (%.1f,%.1f,%.1f): %s in %.1f ms%s", cur.x, cur.y, cur.z,
-					path == null ? "no route" : path.size() + " nodes", (System.nanoTime() - t0) / 1e6, nodes);
+			trace("plan from (%.1f,%.1f,%.1f): %s in %.1f ms (%d expanded%s)%s", cur.x, cur.y, cur.z,
+					path == null ? "no route" : path.size() + " nodes", search.nanosUsed() / 1e6,
+					search.expansions(), search.finished() ? "" : ", OUT OF TIME", nodes);
+			if (path == null) {
+				trace("no-route detail: %s", CushionPathfinder.explain(level, cur, eyeOffset, range, blockRange, canBridge, deadEnds));
+			}
 		}
 		if (path == null || path.size() < 2) {
 			plannedPath = null;
@@ -612,6 +653,10 @@ public final class CushionTravelManager {
 		}
 		plannedPath = path;
 		pathCursor = 1;
+		planKnown.clear();
+		for (Cushion c : CushionNav.cushionsWithin(level, cur, PLAN_SEEN_RADIUS)) {
+			planKnown.add(c.getUUID());
+		}
 		while (pathCursor < path.size() && path.get(pathCursor).distanceToSqr(cur) < 0.36) {
 			pathCursor++;
 		}
@@ -624,6 +669,39 @@ public final class CushionTravelManager {
 			return null;
 		}
 		return skipAheadAlongExisting(level, eye, range);
+	}
+
+	private static final double PLAN_SEEN_RADIUS = 256.0;
+
+	/** Notes every chunk the client currently has real data for, around {@code at}. */
+	private void recordSeenChunks(Level level, Vec3 at) {
+		int pcx = Mth.floor(at.x) >> 4, pcz = Mth.floor(at.z) >> 4;
+		int r = 16;
+		for (int cx = pcx - r; cx <= pcx + r; cx++) {
+			for (int cz = pcz - r; cz <= pcz + r; cz++) {
+				if (CushionPathfinder.chunkKnown(level, cx, cz, null)) {
+					seenChunks.add(CushionPathfinder.chunkKey(cx, cz));
+				}
+			}
+		}
+	}
+
+	/** Whether a cushion we didn't place is visible now that wasn't when the plan was made. */
+	private boolean newCushionsInView(Level level, Vec3 cur) {
+		outer:
+		for (Cushion c : CushionNav.cushionsWithin(level, cur, PLAN_SEEN_RADIUS)) {
+			if (planKnown.contains(c.getUUID())) {
+				continue;
+			}
+			for (Vec3 p : placedThisTrip) {
+				if (p.distanceToSqr(c.position()) < 0.5) {
+					planKnown.add(c.getUUID());
+					continue outer;
+				}
+			}
+			return true;
+		}
+		return false;
 	}
 
 	/**
@@ -876,7 +954,39 @@ public final class CushionTravelManager {
 		Vec3 p = player.position();
 		int feetY = Mth.floor(p.y);
 		Vec3 q = new Vec3(Mth.floor(p.x) + 0.5, feetY, Mth.floor(p.z) + 0.5);
-		return validatedPlacement(player, player.getEyePosition(), level, q, player.entityInteractionRange());
+		CushionNav.PlacePlan here = validatedPlacement(player, player.getEyePosition(), level, q,
+				player.entityInteractionRange());
+		if (here != null) {
+			return here;
+		}
+		// The spot we stand on won't do (a tree root, a slab edge, head in leaves...):
+		// take the best usable spot within reach, nearest the target if there is one.
+		CushionNav.PlacePlan best = null;
+		double bestScore = Double.MAX_VALUE;
+		int r = (int) Math.ceil(player.entityInteractionRange());
+		for (int dx = -r; dx <= r; dx++) {
+			for (int dz = -r; dz <= r; dz++) {
+				int bx = Mth.floor(p.x) + dx, bz = Mth.floor(p.z) + dz;
+				Vec3 cell = CushionNav.findSurfaceInColumn(level, bx, bz, p.y, 2, true, null);
+				if (cell == null) {
+					continue;
+				}
+				CushionNav.PlacePlan plan = validatedPlacement(player, player.getEyePosition(), level, cell,
+						player.entityInteractionRange());
+				if (plan == null) {
+					continue;
+				}
+				double score = hasTarget ? horizDist(cell, targetX, targetZ) : cell.distanceToSqr(p);
+				if (score < bestScore) {
+					bestScore = score;
+					best = plan;
+				}
+			}
+		}
+		if (best == null) {
+			trace("no starter spot around (%.1f,%.1f,%.1f)", p.x, p.y, p.z);
+		}
+		return best;
 	}
 
 	private CushionNav.PlacePlan validatedPlacement(LocalPlayer player, Vec3 eye, Level level, Vec3 q, double range) {
@@ -920,10 +1030,10 @@ public final class CushionTravelManager {
 		if (mc.gameMode == null) {
 			return false;
 		}
-		if (hasTarget && crowded(plan.cushionPos())) {
-			// Already placed DENSITY_MAX cushions around here: we're stuck in this
-			// spot, not travelling. Write the whole area off and re-plan around it.
-			markAreaDead(plan.cushionPos());
+		if (hasTarget && CushionPathfinder.crowded(placedThisTrip, plan.cushionPos())) {
+			// Safety net: the planner already avoids this, so just re-plan.
+			trace("refused crowded placement at (%.1f,%.1f,%.1f)", plan.cushionPos().x, plan.cushionPos().y, plan.cushionPos().z);
+			plannedPath = null;
 			return false;
 		}
 		int slot = ensureCushionInHotbar(player);
@@ -945,34 +1055,6 @@ public final class CushionTravelManager {
 		rememberPlaced(plan.cushionPos());
 		placedThisTrip.add(plan.cushionPos());
 		return true;
-	}
-
-	/**
-	 * Whether placing at {@code pos} would put more than {@link #DENSITY_MAX} of this
-	 * trip's placed cushions inside one 5x5 area at about the same height. Height is
-	 * part of it (±3 blocks), so a staircase climbing a mountain never trips it.
-	 */
-	private boolean crowded(Vec3 pos) {
-		int n = 0;
-		for (Vec3 p : placedThisTrip) {
-			if (Math.abs(p.x - pos.x) <= 2.01 && Math.abs(p.z - pos.z) <= 2.01 && Math.abs(p.y - pos.y) <= 3.01) {
-				n++;
-			}
-		}
-		return n >= DENSITY_MAX;
-	}
-
-	/** Marks the 5x5 (±3 high) area around {@code pos} as a dead end for this trip. */
-	private void markAreaDead(Vec3 pos) {
-		BlockPos c = BlockPos.containing(pos);
-		for (int dx = -2; dx <= 2; dx++) {
-			for (int dz = -2; dz <= 2; dz++) {
-				for (int dy = -3; dy <= 3; dy++) {
-					deadEnds.add(BlockPos.asLong(c.getX() + dx, c.getY() + dy, c.getZ() + dz));
-				}
-			}
-		}
-		plannedPath = null;
 	}
 
 	private void rememberPlaced(Vec3 pos) {
@@ -1144,6 +1226,9 @@ public final class CushionTravelManager {
 	}
 
 	private void resetTargetRouting() {
+		activeSearch = null;
+		searching = false;
+		seenChunks.clear();
 		plannedPath = null;
 		pathCursor = 1;
 		committedTargetDist = Double.MAX_VALUE;

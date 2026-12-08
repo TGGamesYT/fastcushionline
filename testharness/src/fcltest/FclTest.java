@@ -7,13 +7,18 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.entity.decoration.Cushion;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
@@ -47,8 +52,31 @@ public class FclTest implements ClientModInitializer {
 
 	enum Phase { WAIT_TITLE, WAIT_WORLD, SETUP, SETTLE, TRAVEL, SNAP, DONE }
 
+	/**
+	 * One trip. Arena scenarios run in the flat arena at y=SURF; "real" scenarios run in
+	 * a normally generated world, start on the real ground and count cushions inside
+	 * their own box (x0,z0)-(x1,z1).
+	 */
 	record Scenario(String name, boolean reset, List<String> build, double sx, double sz, int tx, int tz,
-			boolean autoPlace, boolean blocks, int timeout) {
+			boolean autoPlace, boolean blocks, int timeout, boolean real, int x0, int z0, int x1, int z1) {
+		Scenario(String name, boolean reset, List<String> build, double sx, double sz, int tx, int tz,
+				boolean autoPlace, boolean blocks, int timeout) {
+			this(name, reset, build, sx, sz, tx, tz, autoPlace, blocks, timeout, false, AX0, AZ0, AX1, AZ1);
+		}
+	}
+
+	/** FCLTEST_WORLD=real: run trips through real biomes of a normally generated world instead. */
+	static final boolean REAL = "real".equals(System.getenv("FCLTEST_WORLD"));
+	static final long SEED = parseSeed(System.getenv("FCLTEST_SEED"));
+	/** Straight-line length of each real-world trip. */
+	static final int TRIP = 140;
+
+	private static long parseSeed(String s) {
+		try {
+			return s == null || s.isBlank() ? 20261208L : Long.parseLong(s.trim());
+		} catch (NumberFormatException e) {
+			return s.hashCode();
+		}
 	}
 
 	private final List<Scenario> scenarios = new ArrayList<>();
@@ -60,14 +88,19 @@ public class FclTest implements ClientModInitializer {
 	private Set<UUID> before = new HashSet<>();
 	private double minY, maxY;
 	private int globalTicks = 0;
+	private int startY = SURF;
+	private float minHealth = 20;
+	private int minAir = 300;
+	private String onlyFilter;
+	/** Where the last trip ended (the cushion the player sat on, else the player). */
+	private Vec3 lastEnd;
 
 	@Override
 	public void onInitializeClient() {
-		defineScenarios();
-		String only = System.getenv("FCLTEST_ONLY");
-		if (only != null && !only.isBlank()) {
-			Set<String> keep = Set.of(only.split(","));
-			scenarios.removeIf(s -> !keep.contains(s.name));
+		onlyFilter = System.getenv("FCLTEST_ONLY");
+		if (!REAL) {
+			defineScenarios();
+			applyFilter();
 		}
 		ClientTickEvents.END_CLIENT_TICK.register(this::tick);
 	}
@@ -132,6 +165,126 @@ public class FclTest implements ClientModInitializer {
 		// 17. Same chasm with no bridge at all: the target is unreachable. It should
 		//     stop at the near edge, not wander about laying cushions.
 		add(new Scenario("unreachable", true, chasm(false), 0.5, 0.5, 90, 0, true, false, 3000));
+	}
+
+	private void applyFilter() {
+		if (onlyFilter != null && !onlyFilter.isBlank()) {
+			List<String> keep = List.of(onlyFilter.split(","));
+			// A real-world filter like "jungle" keeps jungle_out, jungle_back, jungle_rideonly.
+			scenarios.removeIf(s -> keep.stream().noneMatch(k -> s.name.equals(k) || s.name.startsWith(k + "_")));
+		}
+	}
+
+	// ------------------------------------------------------------ real-world trips
+
+	record BiomeGroup(String name, List<ResourceKey<Biome>> biomes) {
+	}
+
+	static final List<BiomeGroup> GROUPS = List.of(
+			new BiomeGroup("plains", List.of(Biomes.PLAINS, Biomes.SUNFLOWER_PLAINS)),
+			new BiomeGroup("forest", List.of(Biomes.FOREST, Biomes.FLOWER_FOREST, Biomes.BIRCH_FOREST)),
+			new BiomeGroup("dark_forest", List.of(Biomes.DARK_FOREST)),
+			new BiomeGroup("jungle", List.of(Biomes.JUNGLE, Biomes.BAMBOO_JUNGLE)),
+			new BiomeGroup("taiga", List.of(Biomes.TAIGA, Biomes.OLD_GROWTH_SPRUCE_TAIGA, Biomes.OLD_GROWTH_PINE_TAIGA)),
+			new BiomeGroup("swamp", List.of(Biomes.SWAMP, Biomes.MANGROVE_SWAMP)),
+			new BiomeGroup("river", List.of(Biomes.RIVER)),
+			new BiomeGroup("frozen_ocean", List.of(Biomes.FROZEN_OCEAN, Biomes.DEEP_FROZEN_OCEAN)),
+			new BiomeGroup("mountains", List.of(Biomes.WINDSWEPT_HILLS, Biomes.STONY_PEAKS, Biomes.JAGGED_PEAKS,
+					Biomes.FROZEN_PEAKS, Biomes.SNOWY_SLOPES, Biomes.GROVE)));
+
+	static final Set<String> WATER_GROUPS = Set.of("taiga", "swamp", "river", "frozen_ocean");
+
+	/**
+	 * Locates each biome group in the real world (nearest to spawn that isn't on top of
+	 * an earlier one) and makes three trips across it: out with auto-place, straight back
+	 * with auto-place (should ride the line it just laid), and out again ride-only.
+	 */
+	private void defineRealScenarios(Minecraft mc) {
+		MinecraftServer srv = mc.getSingleplayerServer();
+		ServerLevel lvl = srv.overworld();
+		BlockPos spawn = srv.submit(() -> lvl.getRespawnData().pos()).join();
+		List<BlockPos> used = new ArrayList<>();
+		double[][] dirs = {{1, 0}, {0, 1}, {0.7071, 0.7071}, {1, -0.5}, {-0.5, 1}, {-1, 0}, {0, -1}, {0.7071, -0.7071}, {-0.7071, 0.7071}};
+		int g = 0;
+		for (BiomeGroup group : GROUPS) {
+			BlockPos found = null;
+			for (int attempt = 0; attempt < 6 && found == null; attempt++) {
+				BlockPos origin = spawn.offset((attempt % 3) * 1500 * (attempt < 3 ? 1 : -1), 0, (attempt / 3) * 1500);
+				var r = srv.submit(() -> lvl.findClosestBiome3d(h -> group.biomes.stream().anyMatch(h::is),
+						origin.atY(64), 3000, 32, 64)).join();
+				if (r == null) {
+					continue;
+				}
+				BlockPos p = r.getFirst();
+				if (used.stream().noneMatch(u -> u.distSqr(p.atY(u.getY())) < 400 * 400)) {
+					found = p;
+				}
+			}
+			if (found == null) {
+				log("biome group " + group.name + ": not found, skipped");
+				continue;
+			}
+			used.add(found);
+			double dx = dirs[g % dirs.length][0], dz = dirs[g % dirs.length][1];
+			double len = Math.hypot(dx, dz);
+			dx /= len;
+			dz /= len;
+			g++;
+			// The located point is the middle of the trip so the route crosses the biome.
+			int ax = (int) Math.round(found.getX() - dx * TRIP / 2), az = (int) Math.round(found.getZ() - dz * TRIP / 2);
+			int bx = (int) Math.round(found.getX() + dx * TRIP / 2), bz = (int) Math.round(found.getZ() + dz * TRIP / 2);
+			int m = 48;
+			int x0 = Math.min(ax, bx) - m, x1 = Math.max(ax, bx) + m, z0 = Math.min(az, bz) - m, z1 = Math.max(az, bz) + m;
+			log(String.format(Locale.ROOT, "biome group %s at (%d,%d): trip (%d,%d) -> (%d,%d)", group.name,
+					found.getX(), found.getZ(), ax, az, bx, bz));
+			scenarios.add(new Scenario(group.name + "_out", true, List.of(), ax + 0.5, az + 0.5, bx, bz, true, false,
+					8000, true, x0, z0, x1, z1));
+			scenarios.add(new Scenario(group.name + "_back", false, List.of(), bx + 0.5, bz + 0.5, ax, az, true, false,
+					8000, true, x0, z0, x1, z1));
+			scenarios.add(new Scenario(group.name + "_rideonly", false, List.of(), ax + 0.5, az + 0.5, bx, bz, false,
+					false, 8000, true, x0, z0, x1, z1));
+			if (WATER_GROUPS.contains(group.name)) {
+				// Crossing water needs building blocks (cushions can't sit on open water):
+				// a parallel trip 48 blocks to the side, with 64 cobblestone to bridge.
+				int ox = (int) Math.round(-dz * 48), oz = (int) Math.round(dx * 48);
+				scenarios.add(new Scenario(group.name + "_bridge", true, List.of(), ax + ox + 0.5, az + oz + 0.5, bx + ox,
+						bz + oz, true, true, 8000, true, x0 + Math.min(0, ox), z0 + Math.min(0, oz), x1 + Math.max(0, ox),
+						z1 + Math.max(0, oz)));
+			}
+		}
+	}
+
+	/**
+	 * A standable start spot near (x,z) on the real ground: prefers dry land that isn't
+	 * a tree, returns {x, y, z} with y the first air block above the ground.
+	 */
+	private static int[] realStart(Minecraft mc, int x, int z) {
+		MinecraftServer srv = mc.getSingleplayerServer();
+		ServerLevel lvl = srv.overworld();
+		return srv.submit(() -> {
+			int[] fallback = null;
+			for (int r = 0; r <= 24; r += 2) {
+				for (int ox = -r; ox <= r; ox += 2) {
+					for (int oz = -r; oz <= r; oz += 2) {
+						if (Math.max(Math.abs(ox), Math.abs(oz)) != r) {
+							continue;
+						}
+						int cx = x + ox, cz = z + oz;
+						lvl.getChunk(cx >> 4, cz >> 4);
+						int y = lvl.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cx, cz);
+						BlockState ground = lvl.getBlockState(new BlockPos(cx, y - 1, cz));
+						if (fallback == null) {
+							fallback = new int[] {cx, y, cz};
+						}
+						if (ground.getFluidState().isEmpty() && !ground.is(BlockTags.LOGS) && !ground.is(BlockTags.LEAVES)
+								&& lvl.getBlockState(new BlockPos(cx, y + 1, cz)).isAir()) {
+							return new int[] {cx, y, cz};
+						}
+					}
+				}
+			}
+			return fallback;
+		}).join();
 	}
 
 	private static List<String> chasm(boolean withWay) {
@@ -268,11 +421,17 @@ public class FclTest implements ClientModInitializer {
 				case WAIT_TITLE -> {
 					if (mc.gui.screen() instanceof TitleScreen) {
 						log("creating test world");
-						mc.createWorldOpenFlows().createFreshLevel("fcltest" + System.currentTimeMillis(),
-								new LevelSettings("fcltest", GameType.SURVIVAL,
-										new LevelSettings.DifficultySettings(Difficulty.PEACEFUL, false, false), true,
-										WorldDataConfiguration.DEFAULT),
-								WorldOptions.testWorldWithRandomSeed(), WorldPresets::createTestWorldDimensions, mc.gui.screen());
+						LevelSettings ls = new LevelSettings("fcltest", GameType.SURVIVAL,
+								new LevelSettings.DifficultySettings(Difficulty.PEACEFUL, false, false), true,
+								WorldDataConfiguration.DEFAULT);
+						if (REAL) {
+							log("creating real world, seed " + SEED);
+							mc.createWorldOpenFlows().createFreshLevel("fcltest-real" + System.currentTimeMillis(), ls,
+									new WorldOptions(SEED, true, false), WorldPresets::createNormalWorldDimensions, mc.gui.screen());
+						} else {
+							mc.createWorldOpenFlows().createFreshLevel("fcltest" + System.currentTimeMillis(), ls,
+									WorldOptions.testWorldWithRandomSeed(), WorldPresets::createTestWorldDimensions, mc.gui.screen());
+						}
 						phase = Phase.WAIT_WORLD;
 						wait = 0;
 					}
@@ -283,8 +442,13 @@ public class FclTest implements ClientModInitializer {
 							server(mc, "time set noon");
 							server(mc, "weather clear");
 							server(mc, "gamerule doDaylightCycle false");
-							// Keep the whole arena loaded: /fill silently fails in unloaded chunks.
-							server(mc, "forceload add " + (AX0 - 16) + " " + (AZ0 - 16) + " " + (AX1 + 16) + " " + (AZ1 + 16));
+							if (REAL) {
+								defineRealScenarios(mc);
+								applyFilter();
+							} else {
+								// Keep the whole arena loaded: /fill silently fails in unloaded chunks.
+								server(mc, "forceload add " + (AX0 - 16) + " " + (AZ0 - 16) + " " + (AX1 + 16) + " " + (AZ1 + 16));
+							}
 							startScenario(mc);
 						}
 					}
@@ -312,7 +476,7 @@ public class FclTest implements ClientModInitializer {
 			t.printStackTrace();
 			finish(mc);
 		}
-		if (globalTicks > 20 * 60 * 90) {
+		if (globalTicks > 20 * 60 * 240) {
 			log("HARNESS GLOBAL TIMEOUT");
 			finish(mc);
 		}
@@ -327,7 +491,14 @@ public class FclTest implements ClientModInitializer {
 		log("=== scenario " + s.name + " ===");
 		String p = mc.player.getName().getString();
 		server(mc, "ride " + p + " dismount");
-		if (s.reset) {
+		if (s.real) {
+			if (s.reset) {
+				// New location: keep its whole box loaded so every cushion placed on the
+				// trip can be counted on the server, wherever the player is by then.
+				server(mc, "forceload remove all");
+				server(mc, "forceload add " + s.x0 + " " + s.z0 + " " + s.x1 + " " + s.z1);
+			}
+		} else if (s.reset) {
 			resetArena(mc);
 		}
 		for (String cmd : s.build) {
@@ -341,10 +512,31 @@ public class FclTest implements ClientModInitializer {
 		}
 		server(mc, "effect give " + p + " minecraft:resistance infinite 255 true");
 		server(mc, "effect give " + p + " minecraft:saturation infinite 255 true");
-		server(mc, "effect give " + p + " minecraft:water_breathing infinite 0 true");
-		server(mc, String.format(Locale.ROOT, "tp %s %.2f %d %.2f 0 0", p, s.sx, SURF, s.sz));
+		double sx = s.sx, sz = s.sz;
+		if (s.real && s.name.endsWith("_back") && lastEnd != null) {
+			// The way back starts exactly where the trip out ended, like a player turning round.
+			server(mc, "effect clear " + p + " minecraft:water_breathing");
+			sx = lastEnd.x;
+			sz = lastEnd.z;
+			startY = (int) Math.ceil(lastEnd.y - 0.01);
+			log(String.format(Locale.ROOT, "  start where the trip out ended (%.1f,%.1f,%.1f)", lastEnd.x, lastEnd.y, lastEnd.z));
+		} else if (s.real) {
+			// Real world: no water breathing, so the drowning safeguard is exercised too.
+			server(mc, "effect clear " + p + " minecraft:water_breathing");
+			int[] st = realStart(mc, (int) Math.floor(s.sx), (int) Math.floor(s.sz));
+			sx = st[0] + 0.5;
+			sz = st[2] + 0.5;
+			startY = st[1];
+			log(String.format(Locale.ROOT, "  start (%d,%d,%d) ground=%s", st[0], st[1], st[2],
+					block(mc, new BlockPos(st[0], st[1] - 1, st[2])).getBlock()));
+		} else {
+			server(mc, "effect give " + p + " minecraft:water_breathing infinite 0 true");
+			startY = SURF;
+		}
+		server(mc, String.format(Locale.ROOT, "tp %s %.2f %d %.2f 0 0", p, sx, startY, sz));
+		server(mc, "effect give " + p + " minecraft:instant_health 1 10 true"); // full health for each trip
 		phase = Phase.SETTLE;
-		wait = 80;
+		wait = s.real ? 300 : 80;
 	}
 
 	private void resetArena(Minecraft mc) {
@@ -363,22 +555,60 @@ public class FclTest implements ClientModInitializer {
 		}
 	}
 
+	static final boolean PROBE = System.getenv("FCLTEST_PROBE") != null;
+
+	/** Probe mode: just time one plan from the start (normal budget, then a huge one). */
+	private void probe(Minecraft mc, Scenario s) {
+		var pl = mc.player;
+		net.minecraft.world.phys.Vec3 start = pl.position();
+		for (long budget : new long[] {-1, 20_000_000_000L}) {
+			dev.tggamesyt.client.CushionPathfinder.budgetOverrideNanos = budget;
+			dev.tggamesyt.client.CushionPathfinder.budgetFactor = dev.tggamesyt.client.CushionPathfinder.MAX_BUDGET_FACTOR;
+			long t0 = System.nanoTime();
+			List<net.minecraft.world.phys.Vec3> path = dev.tggamesyt.client.CushionPathfinder.plan(mc.level, start,
+					dev.tggamesyt.client.CushionNav.DEFAULT_SEATED_EYE, s.tx + 0.5, s.tz + 0.5, pl.entityInteractionRange(),
+					pl.blockInteractionRange(), false, s.autoPlace, new HashSet<>(), new ArrayList<>());
+			double ms = (System.nanoTime() - t0) / 1e6;
+			var end = path == null ? null : path.get(path.size() - 1);
+			log(String.format(Locale.ROOT,
+					"PROBE %-20s budget=%s %.0f ms expanded=%d nodes=%d checks=%d truncated=%s path=%s end=%s dEnd=%.0f",
+					s.name, budget < 0 ? "normal" : "20s", ms, dev.tggamesyt.client.CushionPathfinder.lastExpansions,
+					dev.tggamesyt.client.CushionPathfinder.lastNodes, dev.tggamesyt.client.CushionPathfinder.lastChecks,
+					dev.tggamesyt.client.CushionPathfinder.lastTruncated, path == null ? "null" : path.size(), end,
+					end == null ? -1 : Math.hypot(end.x - s.tx - 0.5, end.z - s.tz - 0.5)));
+		}
+		dev.tggamesyt.client.CushionPathfinder.budgetOverrideNanos = -1;
+		if (System.getenv("FCLTEST_MAP") != null) {
+			log("  map around start (target is " + (s.tx - (int) Math.floor(start.x)) + "," + (s.tz - (int) Math.floor(start.z))
+					+ " away):" + dev.tggamesyt.client.CushionPathfinder.map(mc.level, start, 40,
+							dev.tggamesyt.client.CushionNav.DEFAULT_SEATED_EYE));
+		}
+	}
+
 	private void beginTravel(Minecraft mc) {
 		Scenario s = scenarios.get(idx);
+		if (PROBE) {
+			probe(mc, s);
+			idx++;
+			startScenario(mc);
+			return;
+		}
 		CushionTravelManager m = FastCushionLineClient.manager;
 		m.config().setAutoPlace(s.autoPlace);
 		m.config().setBreakBehind(false);
 		m.config().setShowPath(true);
-		before = cushionIds(mc);
+		before = cushionIds(mc, s);
 		int expected = (int) s.build.stream().filter(c -> c.startsWith("summon minecraft:cushion")).count();
 		if (s.reset && before.size() != expected) {
 			StringBuilder sb = new StringBuilder();
-			for (Cushion c : allCushions(mc)) {
+			for (Cushion c : allCushions(mc, s)) {
 				sb.append(String.format(Locale.ROOT, " (%.1f,%.1f,%.1f)", c.position().x, c.position().y, c.position().z));
 			}
 			log("  WARNING: " + before.size() + " cushions present before travel, expected " + expected + ":" + sb);
 		}
 		minY = maxY = mc.player.getY();
+		minHealth = mc.player.getHealth();
+		minAir = mc.player.getAirSupply();
 		travelTicks = 0;
 		m.setTarget(s.tx, s.tz);
 		phase = Phase.TRAVEL;
@@ -390,6 +620,8 @@ public class FclTest implements ClientModInitializer {
 		travelTicks++;
 		minY = Math.min(minY, mc.player.getY());
 		maxY = Math.max(maxY, mc.player.getY());
+		minHealth = Math.min(minHealth, mc.player.getHealth());
+		minAir = Math.min(minAir, mc.player.getAirSupply());
 		boolean done = !m.isTraveling() && travelTicks > 2;
 		if (travelTicks > s.timeout) {
 			m.cancel();
@@ -402,7 +634,8 @@ public class FclTest implements ClientModInitializer {
 			double mx = (s.sx + s.tx) / 2.0, mz = (s.sz + s.tz) / 2.0;
 			server(mc, "ride " + p + " dismount");
 			server(mc, "gamemode spectator " + p);
-			server(mc, String.format(Locale.ROOT, "tp %s %.1f %d %.1f 0 90", p, mx, SURF + 70, mz));
+			int camY = s.real ? (int) maxY + 110 : SURF + 70;
+			server(mc, String.format(Locale.ROOT, "tp %s %.1f %d %.1f 0 90", p, mx, camY, mz));
 			if (!mc.gui.hud.isHidden()) {
 				mc.gui.hud.toggle();
 			}
@@ -415,9 +648,10 @@ public class FclTest implements ClientModInitializer {
 
 	private void record(Minecraft mc, Scenario s, boolean timedOut) {
 		Vec3 p = mc.player.position();
+		lastEnd = mc.player.getVehicle() != null ? mc.player.getVehicle().position() : p;
 		double dist = Math.hypot(p.x - (s.tx + 0.5), p.z - (s.tz + 0.5));
 		List<Cushion> placed = new ArrayList<>();
-		for (Cushion c : allCushions(mc)) {
+		for (Cushion c : allCushions(mc, s)) {
 			if (!before.contains(c.getUUID())) {
 				placed.add(c);
 			}
@@ -441,16 +675,18 @@ public class FclTest implements ClientModInitializer {
 			int cluster = 0;
 			for (Cushion o : placed) {
 				Vec3 a = c.position(), b = o.position();
-				if (Math.abs(a.x - b.x) <= 2.01 && Math.abs(a.z - b.z) <= 2.01 && Math.abs(a.y - b.y) <= 3.01) {
+				if (Math.abs(a.x - b.x) <= 2.01 && Math.abs(a.z - b.z) <= 2.01 && Math.abs(a.y - b.y) <= 1.01) {
 					cluster++;
 				}
 			}
 			maxCluster = Math.max(maxCluster, cluster);
 		}
 		String reason = timedOut ? "TIMEOUT" : FastCushionLineClient.manager.lastStopReason();
+		double straight = Math.hypot(s.sx - (s.tx + 0.5), s.sz - (s.tz + 0.5));
 		String line = String.format(Locale.ROOT,
-				"RESULT %-22s arrived=%-5s placed=%3d dist=%6.1f ticks=%5d maxIn5x5=%2d onTree=%d headBlocked=%d y=[%.0f..%.0f] reason=%s",
-				s.name, dist <= 2.5, placed.size(), dist, travelTicks, maxCluster, onTree, headBlocked, minY, maxY, reason);
+				"RESULT %-22s arrived=%-5s placed=%3d dist=%6.1f/%.0f ticks=%5d pileUp=%2d onTree=%d headBlocked=%d y=[%.0f..%.0f] minHp=%.0f minAir=%d reason=%s",
+				s.name, dist <= 2.5, placed.size(), dist, straight, travelTicks, maxCluster, onTree, headBlocked, minY, maxY,
+				minHealth, minAir, reason);
 		log(line);
 		if (bad.length() > 0) {
 			log("  VIOLATIONS:" + bad);
@@ -463,9 +699,9 @@ public class FclTest implements ClientModInitializer {
 		log(pts.toString());
 	}
 
-	private Set<UUID> cushionIds(Minecraft mc) {
+	private Set<UUID> cushionIds(Minecraft mc, Scenario sc) {
 		Set<UUID> ids = new HashSet<>();
-		for (Cushion c : allCushions(mc)) {
+		for (Cushion c : allCushions(mc, sc)) {
 			ids.add(c.getUUID());
 		}
 		return ids;
@@ -476,10 +712,10 @@ public class FclTest implements ClientModInitializer {
 	 * tracks entities near the player, so counting client-side misses cushions far
 	 * behind the end of a long trip.
 	 */
-	private List<Cushion> allCushions(Minecraft mc) {
+	private List<Cushion> allCushions(Minecraft mc, Scenario sc) {
 		MinecraftServer s = mc.getSingleplayerServer();
 		return s.submit(() -> new ArrayList<>(s.overworld().getEntitiesOfClass(Cushion.class,
-				new AABB(AX0 - 16, 60, AZ0 - 16, AX1 + 16, 160, AZ1 + 16)))).join();
+				new AABB(sc.x0 - 16, -64, sc.z0 - 16, sc.x1 + 16, 320, sc.z1 + 16)))).join();
 	}
 
 	/** Block state read on the server too (the client may not have far chunks). */

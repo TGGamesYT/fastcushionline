@@ -154,7 +154,9 @@ public final class CushionNav {
 		Vec3 off = eyeOffset != null ? eyeOffset : DEFAULT_SEATED_EYE;
 		BlockPos eye = BlockPos.containing(cushionPos.add(off));
 		BlockPos above = BlockPos.containing(cushionPos).above();
-		return !suffocates(level, eye) && !suffocates(level, above);
+		// Also never seat the player with their head under water (or lava): a line
+		// along a lake or river bed drowns you on a long trip.
+		return !suffocates(level, eye) && !suffocates(level, above) && level.getFluidState(eye).isEmpty();
 	}
 
 	private static boolean suffocates(Level level, BlockPos pos) {
