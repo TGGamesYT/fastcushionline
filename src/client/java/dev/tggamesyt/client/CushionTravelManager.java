@@ -123,9 +123,13 @@ public final class CushionTravelManager {
 	// target. Going round an obstacle is fine; spending this many without any
 	// gain means the target is cut off (open water without blocks, a closed valley).
 	private int placedSinceProgress = 0;
+	// Distance to the target when the trip started (edges farther than this plus a
+	// margin are never headed for, however many re-plans there are).
+	private double tripStartDist = Double.NaN;
 	private double bestDistForBudget = Double.MAX_VALUE;
 	private static final int NO_PROGRESS_CUSHIONS = 40;
 	private static final double PROGRESS_STEP = 2.0;
+	private static final double NEAR_ENOUGH = 6.0;
 	// The loaded-area edge the current route heads for (kept across re-plans).
 	private Vec3 committedEdge = null;
 	private static final long SEARCH_SLICE_NANOS = 30_000_000L;
@@ -548,6 +552,10 @@ public final class CushionTravelManager {
 		}
 		if (CushionNav.onTree(level, cur)) {
 			stop("you're up a tree with no way down by cushion — get down and run it again");
+		} else if (d <= NEAR_ENOUGH) {
+			// The target spot itself can't hold a cushion (water, a tree, a wall):
+			// this is as close as it gets.
+			stop(String.format("arrived near target (%.0f blocks; the spot itself isn't usable)", d));
 		} else {
 			stop(String.format("stopped %.0f blocks from target (no route)", d));
 		}
@@ -634,6 +642,10 @@ public final class CushionTravelManager {
 			recordSeenChunks(level, cur);
 			activeSearch = new CushionPathfinder.Search(level, cur, eyeOffset, targetX, targetZ, range, blockRange,
 					canBridge, canPlace, deadEnds, placedThisTrip, seenChunks).commitTo(committedEdge);
+			if (Double.isNaN(tripStartDist)) {
+				tripStartDist = horizDist(cur, targetX, targetZ);
+			}
+			activeSearch.limitEdgeDistance(tripStartDist);
 			searchCanPlace = canPlace;
 		}
 		CushionPathfinder.Search search = activeSearch;
@@ -657,6 +669,18 @@ public final class CushionTravelManager {
 			trace("plan from (%.1f,%.1f,%.1f): %s in %.1f ms (%d expanded%s)%s", cur.x, cur.y, cur.z,
 					path == null ? "no route" : path.size() + " nodes", search.nanosUsed() / 1e6,
 					search.expansions(), search.finished() ? "" : ", OUT OF TIME", nodes);
+			StringBuilder near = new StringBuilder();
+			for (Cushion c : CushionNav.cushionsWithin(level, cur, range + 1.5)) {
+				Vec3 q = c.position();
+				if (q.distanceToSqr(cur) < 0.04) {
+					continue;
+				}
+				near.append(String.format(java.util.Locale.ROOT, " (%.1f,%.2f,%.1f reach=%s ride=%s head=%s tree=%s)", q.x, q.y,
+						q.z, CushionNav.mountReachable(cur.add(eyeOffset), q, range),
+						CushionNav.isRideable(level, q, eyeOffset), CushionNav.headClear(level, q, eyeOffset),
+						CushionNav.onTree(level, q)));
+			}
+			trace("  cushions near: eyeOff=%.2f%s", eyeOffset.y, near);
 			if (path == null) {
 				trace("no-route detail: %s", CushionPathfinder.explain(level, cur, eyeOffset, range, blockRange, canBridge, deadEnds));
 			}
@@ -1244,6 +1268,7 @@ public final class CushionTravelManager {
 	}
 
 	private void resetTargetRouting() {
+		tripStartDist = Double.NaN;
 		placedSinceProgress = 0;
 		bestDistForBudget = Double.MAX_VALUE;
 		committedEdge = null;

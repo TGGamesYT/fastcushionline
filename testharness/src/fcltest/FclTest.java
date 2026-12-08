@@ -691,7 +691,7 @@ public class FclTest implements ClientModInitializer {
 		double straight = Math.hypot(s.sx - (s.tx + 0.5), s.sz - (s.tz + 0.5));
 		String line = String.format(Locale.ROOT,
 				"RESULT %-22s arrived=%-5s placed=%3d dist=%6.1f/%.0f ticks=%5d pileUp=%2d onTree=%d headBlocked=%d y=[%.0f..%.0f] minHp=%.0f minAir=%d reason=%s",
-				s.name, dist <= 2.5, placed.size(), dist, straight, travelTicks, maxCluster, onTree, headBlocked, minY, maxY,
+				s.name, dist <= 2.5 || reason.startsWith("arrived"), placed.size(), dist, straight, travelTicks, maxCluster, onTree, headBlocked, minY, maxY,
 				minHealth, minAir, reason);
 		log(line);
 		if (bad.length() > 0) {

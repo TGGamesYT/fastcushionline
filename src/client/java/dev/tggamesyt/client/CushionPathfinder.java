@@ -62,6 +62,8 @@ public final class CushionPathfinder {
 	// to the goal instead of flooding the whole loaded area, while pockets that
 	// lead nowhere are still searched out before being abandoned.
 	private static final double H_WEIGHT = 1.4;
+	// Existing cushions (in distinct columns) from which a search turns line-aware.
+	private static final int LINE_AWARE_MIN = 4;
 
 	// Estimated cost per hop still needed from the edge of the loaded world to the
 	// target (unknown ground: priced as placements, a touch above the optimistic
@@ -147,10 +149,14 @@ public final class CushionPathfinder {
 		private final List<Vec3> placedThisTrip;
 		private final Set<Long> seenChunks;
 		private Vec3 committedGoal;
+		private double maxEdgeDist;
 
 		private final Map<Long, List<Double>> existingCol = new HashMap<>();
 		private final Map<Long, Node> nodes = new HashMap<>();
-		private final PriorityQueue<Node> open = new PriorityQueue<>((a, b) -> Double.compare(a.f, b.f));
+		// Ties (common: along a straight run f barely changes) go to the deeper node.
+		private final PriorityQueue<Node> open = new PriorityQueue<>(
+				(a, b) -> Double.compare(a.f - 1e-3 * a.g, b.f - 1e-3 * b.g));
+		private double hw = H_WEIGHT;
 		private final Map<Long, Cell> columnMemo = new HashMap<>();
 		private final Map<Long, Boolean> routableMemo = new HashMap<>();
 		private final Map<Long, Boolean> chunkMemo = new HashMap<>();
@@ -183,6 +189,7 @@ public final class CushionPathfinder {
 			this.startBy = Mth.floor(start.y);
 			this.startBz = Mth.floor(start.z);
 			this.startDist = horiz(start, targetX, targetZ);
+			this.maxEdgeDist = startDist + MAX_EDGE_DETOUR;
 			this.allowBridge = allowBridge;
 			this.placementAllowed = placementAllowed;
 			this.deadEnds = deadEnds;
@@ -198,9 +205,16 @@ public final class CushionPathfinder {
 				int cz = Mth.floor(c.position().z);
 				existingCol.computeIfAbsent(col(cx, cz), k -> new ArrayList<>()).add(c.position().y);
 			}
+			// With existing cushions around, search without the greedy weighting: a
+			// winding line (short or sideways hops at a quarter of the cost) then beats
+			// a straight run of new placements whenever it really is cheaper, instead of
+			// the greedy search finding the straight run first and stopping there.
+			if (existingCol.size() >= LINE_AWARE_MIN) {
+				hw = 1.0;
+			}
 			startNode = new Node(start);
 			startNode.g = 0;
-			startNode.f = h(start, targetX, targetZ, hop);
+			startNode.f = h(start);
 			nodes.put(key(startBx, startBy, startBz), startNode);
 			open.add(startNode);
 		}
@@ -212,6 +226,15 @@ public final class CushionPathfinder {
 		/** The edge the previous route was heading for (see {@link #COMMIT_BONUS}); may be null. */
 		public Search commitTo(Vec3 goal) {
 			this.committedGoal = goal;
+			return this;
+		}
+
+		/**
+		 * Caps how far from the target an edge may be, measured from where the whole
+		 * trip started (so successive re-plans can't drift ever further away).
+		 */
+		public Search limitEdgeDistance(double tripStartDist) {
+			this.maxEdgeDist = Math.min(maxEdgeDist, tripStartDist + MAX_EDGE_DETOUR);
 			return this;
 		}
 
@@ -271,7 +294,7 @@ public final class CushionPathfinder {
 						done = true;
 						break;
 					}
-					if (d <= startDist + MAX_EDGE_DETOUR) {
+					if (d <= maxEdgeDist) {
 						int edge = edgeKind(level, cur.pos, chunkMemo, seenChunks);
 						if (edge != EDGE_NONE) {
 							// At the edge of what's loaded: the route can go on from here,
@@ -282,7 +305,7 @@ public final class CushionPathfinder {
 							Node term = new Node(cur.pos);
 							term.terminal = true;
 							term.parent = cur;
-							term.g = cur.g + H_WEIGHT * UNKNOWN_HOP_COST * d / hop
+							term.g = cur.g + hw * UNKNOWN_HOP_COST * d / hop
 									+ (edge == EDGE_SEEN ? SEEN_EDGE_PENALTY : 0.0);
 							if (committedGoal != null && horiz(cur.pos, committedGoal.x, committedGoal.z) <= COMMIT_RADIUS) {
 								term.g = Math.max(cur.g, term.g - COMMIT_BONUS);
@@ -374,7 +397,7 @@ public final class CushionPathfinder {
 					}
 					nb.g = ng;
 					nb.parent = cur;
-					nb.f = ng + h(q, targetX, targetZ, hop);
+					nb.f = ng + h(q);
 					open.add(nb);
 				}
 			}
@@ -418,6 +441,11 @@ public final class CushionPathfinder {
 			}
 			Collections.reverse(path);
 			return path;
+		}
+
+		/** Estimated remaining cost: hops still needed at full reach, priced as placements. */
+		private double h(Vec3 p) {
+			return hw * horiz(p, targetX, targetZ) / hop * PLACE_COST;
 		}
 
 		private long key(int bx, int by, int bz) {
@@ -641,11 +669,6 @@ public final class CushionPathfinder {
 			}
 		}
 		return new Cell(null, false);
-	}
-
-	/** Estimated remaining cost: hops still needed at full reach, priced as placements. */
-	private static double h(Vec3 p, double tx, double tz, double hop) {
-		return H_WEIGHT * horiz(p, tx, tz) / hop * PLACE_COST;
 	}
 
 	private static double horiz(Vec3 p, double x, double z) {
