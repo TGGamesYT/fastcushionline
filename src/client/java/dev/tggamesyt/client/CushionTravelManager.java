@@ -25,9 +25,11 @@ import net.minecraft.world.phys.Vec3;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -99,28 +101,31 @@ public final class CushionTravelManager {
 	// pathfinder avoids routing back onto them, so once we escape a dead-end (a
 	// tree top, a ledge) we go around instead of bouncing straight back into it.
 	private final Set<Long> deadEnds = new HashSet<>();
-	// Progress watchdog: stop if we stop getting closer to the target for a while
-	// (catches oscillation and genuine dead-ends without waiting forever). Kept
-	// generous so a legitimate detour down and around a big obstacle (a tree, a
-	// wall) has time to come back toward the target before we give up.
-	private static final int TARGET_STALL = 400;
-	// How far past our best approach we'll let a detour wander before giving up —
-	// a spatial backstop for the dead-end escape so it can round obstacles without
-	// roaming off across the world.
-	private static final double MAX_DETOUR = 64.0;
-	private double closestToTarget = Double.MAX_VALUE;
-	private int noProgressTicks = 0;
-	// Anti-backtrack ratchet: the smallest target distance any cushion we have
-	// committed to has had. The greedy selectors never hop to something farther
-	// from the target than this (minus a margin), so travel can't bounce back and
-	// forth between two cushions while the planned route points forward.
+	// Loop detection: how many times each cushion cell has been boarded this trip. A
+	// real route — even one that first heads away from the target — visits a cell
+	// once; coming back to the same cell again and again means we're cycling, so
+	// that cell is treated as a dead end and avoided, and persistent cycling stops.
+	private final Map<Long, Integer> visits = new HashMap<>();
+	private static final int VISIT_DEAD_END = 3;
+	private static final int VISIT_GIVE_UP = 6;
+	// Every cushion placed this trip, for the density rule: never more than
+	// DENSITY_MAX placed cushions within a 5x5 area at about the same height (a
+	// staircase up a mountain spreads vertically, so it doesn't count). Piling
+	// cushions into one spot means we're stuck there, not travelling.
+	private final List<Vec3> placedThisTrip = new ArrayList<>();
+	private static final int DENSITY_MAX = 3;
+	// Logs planning timings when the FCL_DEBUG environment variable is set.
+	private static final boolean DEBUG = System.getenv("FCL_DEBUG") != null;
+
+	private void trace(String fmt, Object... args) {
+		if (DEBUG) {
+			dev.tggamesyt.FastCushionLine.LOGGER.info("[fcl] t=" + ticks + " " + String.format(java.util.Locale.ROOT, fmt, args));
+		}
+	}
+	// Smallest target distance of any cushion we've landed on; used only by the
+	// greedy fallback so it can never pick something behind us.
 	private double committedTargetDist = Double.MAX_VALUE;
-	// True while we're following a planned route that genuinely ends closer to the
-	// target than our best so far. Such a route may first head away (a line that
-	// loops around a lake, or back along a previous trip), so while it holds, the
-	// "no progress" / detour watchdogs and the anti-backtrack re-seat filter stand
-	// down — they exist to stop aimless wandering, not a real route.
-	private boolean planImproves = false;
+	private String lastStopReason = null;
 
 	// Smooth-camera slide, done entirely at render time so it is immune to
 	// tick/packet ordering (sampling the seat in the tick caused a one-frame snap
@@ -169,14 +174,26 @@ public final class CushionTravelManager {
 		if (current != lastCushion) {
 			onSitChanged(current);
 			if (current != null) {
+				trace("boarded (%.2f,%.2f,%.2f)", current.getX(), current.getY(), current.getZ());
+			} else {
+				trace("off seat at (%.2f,%.2f,%.2f)", player.getX(), player.getY(), player.getZ());
+			}
+			if (current != null) {
 				sinceProgress = 0;  // boarding a cushion counts as progress
 				clearPending();     // completed this hop; plan the next one fresh
 				if (traveling && hasTarget) {
-					// Ratchet our best progress forward as we actually land on cushions.
 					committedTargetDist = Math.min(committedTargetDist,
 							horizDist(current.position(), targetX, targetZ));
-					if (planImproves) {
-						noProgressTicks = 0; // riding a real route, even if it bends away first
+					// Loop detection: a real route boards each cell once.
+					long cell = BlockPos.containing(current.position()).asLong();
+					int n = visits.merge(cell, 1, Integer::sum);
+					if (n >= VISIT_GIVE_UP) {
+						stop("kept circling the same spot — no way forward found");
+						return;
+					}
+					if (n >= VISIT_DEAD_END) {
+						deadEnds.add(cell); // stop routing back through here
+						plannedPath = null;
 					}
 				}
 			}
@@ -191,19 +208,6 @@ public final class CushionTravelManager {
 		if (traveling && ++sinceProgress > STUCK_LIMIT) {
 			stop("stuck");
 			return;
-		}
-
-		// Progress watchdog: give up if we stop getting closer to the target for a
-		// while (backstop against oscillation and dead-ends).
-		if (traveling && hasTarget) {
-			double d = horizDist(player.position(), targetX, targetZ);
-			if (d < closestToTarget - 0.4) {
-				closestToTarget = d;
-				noProgressTicks = 0;
-			} else if (++noProgressTicks > TARGET_STALL) {
-				stop(String.format("no progress toward target (%.0f blocks away)", d));
-				return;
-			}
 		}
 
 		if (current == null) {
@@ -473,24 +477,15 @@ public final class CushionTravelManager {
 	}
 
 	/**
-	 * Target mode: follow the A* route. The route already weighs riding existing
-	 * cushions (half the time of place-then-mount) against placing new ones, and it
-	 * is re-planned before every placement (see {@link #targetNextNode}), so a line
-	 * that would be faster is picked up the moment it's in view. Greedy line-reuse
-	 * is only a fallback when the planner has nothing.
+	 * Target mode: follow the A* route (see {@link CushionPathfinder}). The route
+	 * already prefers riding existing cushions over placing, routes around closed
+	 * dead ends, and is followed as planned until it runs out or a step fails.
+	 * Greedy line-reuse is only a fallback when the planner has nothing.
 	 */
 	private void advanceTarget(LocalPlayer player, Level level, Cushion current, Vec3 cur, double range) {
 		double d = horizDist(cur, targetX, targetZ);
 		if (d <= ARRIVE_DIST) {
 			stop("arrived at target");
-			return;
-		}
-		// Bound how far we'll wander away from our best approach while detouring
-		// around an obstacle, so a dead-end escape can't turn into endless roaming.
-		// A planned route that really ends closer is exempt — it's going somewhere.
-		if (!planImproves && committedTargetDist != Double.MAX_VALUE && d > committedTargetDist + MAX_DETOUR) {
-			stop(String.format("gave up detouring (%.0f blocks off the best approach)",
-					d - committedTargetDist));
 			return;
 		}
 
@@ -582,32 +577,39 @@ public final class CushionTravelManager {
 	}
 
 	/**
-	 * The next node to move to along the planned route. While the next node is an
-	 * existing cushion it follows the current path (sticky, so riding a line can't
-	 * oscillate). Before it would <em>place</em> a cushion, though, it always
-	 * re-plans first: placing is the expensive, committal step, and a fresh plan
-	 * sees any existing line now in view that would be faster to ride — this is what
-	 * stops it locking onto its own placement route and building beside a line.
+	 * The next node to move to along the planned route. Sticky: it follows the
+	 * current plan (it already accounts for every existing cushion within the
+	 * planning horizon) and only re-plans when the plan is used up, its next node is
+	 * out of reach, or a step on it failed.
 	 */
 	private Vec3 targetNextNode(Level level, Vec3 cur, Vec3 eyeOffset, double range, double blockRange,
 			boolean canBridge, boolean canPlace) {
 		Vec3 eye = cur.add(eyeOffset);
 		if (plannedPath != null && pathCursor < plannedPath.size()) {
 			Vec3 node = plannedPath.get(pathCursor);
-			if (CushionNav.mountReachable(eye, node, range)
-					&& CushionNav.cushionAt(level, node, MOUNT_MATCH_EPS) != null) {
+			if (CushionNav.mountReachable(eye, node, range)) {
 				return skipAheadAlongExisting(level, eye, range);
 			}
 		}
+		long t0 = System.nanoTime();
 		List<Vec3> path = CushionPathfinder.plan(level, cur, eyeOffset, targetX, targetZ, range, blockRange,
 				canBridge, canPlace, deadEnds);
+		if (DEBUG) {
+			StringBuilder nodes = new StringBuilder();
+			if (path != null) {
+				for (int i = 1; i < Math.min(path.size(), 5); i++) {
+					nodes.append(String.format(java.util.Locale.ROOT, " (%.1f,%.1f,%.1f)", path.get(i).x, path.get(i).y, path.get(i).z));
+				}
+				Vec3 end = path.get(path.size() - 1);
+				nodes.append(String.format(java.util.Locale.ROOT, " ... end (%.1f,%.1f,%.1f)", end.x, end.y, end.z));
+			}
+			trace("plan from (%.1f,%.1f,%.1f): %s in %.1f ms%s", cur.x, cur.y, cur.z,
+					path == null ? "no route" : path.size() + " nodes", (System.nanoTime() - t0) / 1e6, nodes);
+		}
 		if (path == null || path.size() < 2) {
 			plannedPath = null;
-			planImproves = false;
 			return null;
 		}
-		double best = Math.min(horizDist(cur, targetX, targetZ), committedTargetDist);
-		planImproves = horizDist(path.get(path.size() - 1), targetX, targetZ) < best - 0.5;
 		plannedPath = path;
 		pathCursor = 1;
 		while (pathCursor < path.size() && path.get(pathCursor).distanceToSqr(cur) < 0.36) {
@@ -894,6 +896,7 @@ public final class CushionTravelManager {
 	// ----------------------------------------------------------- game actions
 
 	private void mountCushion(LocalPlayer player, Cushion c) {
+		trace("mount -> (%.2f,%.2f,%.2f)", c.getX(), c.getY(), c.getZ());
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.gameMode == null) {
 			return;
@@ -917,6 +920,12 @@ public final class CushionTravelManager {
 		if (mc.gameMode == null) {
 			return false;
 		}
+		if (hasTarget && crowded(plan.cushionPos())) {
+			// Already placed DENSITY_MAX cushions around here: we're stuck in this
+			// spot, not travelling. Write the whole area off and re-plan around it.
+			markAreaDead(plan.cushionPos());
+			return false;
+		}
 		int slot = ensureCushionInHotbar(player);
 		if (slot < 0) {
 			return false; // no cushions available anywhere
@@ -929,10 +938,41 @@ public final class CushionTravelManager {
 			inv.setSelectedSlot(slot);
 		}
 		BlockHitResult hit = new BlockHitResult(plan.hitLocation(), Direction.UP, plan.supportPos(), false);
+		trace("PLACE at (%.2f,%.2f,%.2f) support %s", plan.cushionPos().x, plan.cushionPos().y, plan.cushionPos().z,
+				plan.supportPos().toShortString());
 		mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
 		player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
 		rememberPlaced(plan.cushionPos());
+		placedThisTrip.add(plan.cushionPos());
 		return true;
+	}
+
+	/**
+	 * Whether placing at {@code pos} would put more than {@link #DENSITY_MAX} of this
+	 * trip's placed cushions inside one 5x5 area at about the same height. Height is
+	 * part of it (±3 blocks), so a staircase climbing a mountain never trips it.
+	 */
+	private boolean crowded(Vec3 pos) {
+		int n = 0;
+		for (Vec3 p : placedThisTrip) {
+			if (Math.abs(p.x - pos.x) <= 2.01 && Math.abs(p.z - pos.z) <= 2.01 && Math.abs(p.y - pos.y) <= 3.01) {
+				n++;
+			}
+		}
+		return n >= DENSITY_MAX;
+	}
+
+	/** Marks the 5x5 (±3 high) area around {@code pos} as a dead end for this trip. */
+	private void markAreaDead(Vec3 pos) {
+		BlockPos c = BlockPos.containing(pos);
+		for (int dx = -2; dx <= 2; dx++) {
+			for (int dz = -2; dz <= 2; dz++) {
+				for (int dy = -3; dy <= 3; dy++) {
+					deadEnds.add(BlockPos.asLong(c.getX() + dx, c.getY() + dy, c.getZ() + dz));
+				}
+			}
+		}
+		plannedPath = null;
 	}
 
 	private void rememberPlaced(Vec3 pos) {
@@ -1106,11 +1146,10 @@ public final class CushionTravelManager {
 	private void resetTargetRouting() {
 		plannedPath = null;
 		pathCursor = 1;
-		closestToTarget = Double.MAX_VALUE;
-		noProgressTicks = 0;
 		committedTargetDist = Double.MAX_VALUE;
-		planImproves = false;
 		deadEnds.clear();
+		visits.clear();
+		placedThisTrip.clear();
 	}
 
 	// --------------------------------------------------------- path rendering
@@ -1222,14 +1261,6 @@ public final class CushionTravelManager {
 					|| deadEnds.contains(BlockPos.containing(c.position()).asLong())) {
 				continue; // never re-seat up a tree, into a wall, or onto a known dead-end
 			}
-			if (hasTarget && !planImproves) {
-				double dd = horizDist(c.position(), targetX, targetZ);
-				// Don't re-seat onto a cushion well behind our best progress — that
-				// is the mid-hop bounce-back that looks like oscillation.
-				if (dd > committedTargetDist + 0.5) {
-					continue;
-				}
-			}
 			double score = hasTarget
 					? horizDist(c.position(), targetX, targetZ)
 					: c.position().distanceToSqr(pos);
@@ -1260,6 +1291,9 @@ public final class CushionTravelManager {
 
 	private void stop(String reason) {
 		boolean was = traveling;
+		if (was) {
+			lastStopReason = reason;
+		}
 		Minecraft mc = Minecraft.getInstance();
 		LocalPlayer player = mc.player;
 		// Sweep up reachable cushions we placed (e.g. a dead-end attempt) before
@@ -1323,6 +1357,7 @@ public final class CushionTravelManager {
 		targetZ = z + 0.5;
 		hasTarget = true;
 		hopDelta = null;
+		lastStopReason = "not started (no cushion in reach and nothing to place)";
 
 		Entity vehicle = player.getVehicle();
 		Cushion current = vehicle instanceof Cushion c ? c : null;
@@ -1356,6 +1391,11 @@ public final class CushionTravelManager {
 
 	public void cancel() {
 		stop("cancelled");
+	}
+
+	/** Why travel last ended (e.g. "arrived at target"), or null if it hasn't yet. */
+	public String lastStopReason() {
+		return lastStopReason;
 	}
 
 	public boolean isTraveling() {

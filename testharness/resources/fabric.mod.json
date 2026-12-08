@@ -1,0 +1,13 @@
+{
+	"schemaVersion": 1,
+	"id": "fcltest",
+	"version": "1.0.0",
+	"name": "FastCushionLine test harness",
+	"environment": "client",
+	"entrypoints": {
+		"client": ["fcltest.FclTest"]
+	},
+	"depends": {
+		"fastcushionline": "*"
+	}
+}

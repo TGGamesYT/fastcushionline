@@ -125,13 +125,23 @@ public final class CushionNav {
 	 * (rather than by height) leaves mountain and hill climbing completely alone.
 	 */
 	public static boolean isTreeBlock(BlockState state) {
-		return state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS);
+		// Climbables cover vines (and cave vines, twisting/weeping vines, ladders,
+		// scaffolding): they hang off trees and walls and lead nowhere for cushions.
+		return state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS) || state.is(BlockTags.CLIMBABLE);
 	}
 
-	/** Whether a cushion at {@code cushionPos} rests on a tree (leaves or a log). */
+	/**
+	 * Whether a cushion at {@code cushionPos} would be on a tree: resting on leaves,
+	 * a log or a vine, sitting inside a vine, or perched on something (snow, a vine
+	 * mat) that itself sits on leaves or logs.
+	 */
 	public static boolean onTree(Level level, Vec3 cushionPos) {
+		BlockPos cell = BlockPos.containing(cushionPos);
+		if (isTreeBlock(level.getBlockState(cell))) {
+			return true;
+		}
 		BlockPos below = BlockPos.containing(cushionPos.x, cushionPos.y - 0.05, cushionPos.z);
-		return isTreeBlock(level.getBlockState(below));
+		return isTreeBlock(level.getBlockState(below)) || isTreeBlock(level.getBlockState(below.below()));
 	}
 
 	/**
