@@ -119,6 +119,13 @@ public final class CushionTravelManager {
 	private CushionPathfinder.Search activeSearch = null;
 	private boolean searchCanPlace = false;
 	private boolean searching = false;
+	// Waste guard: cushions placed since we last got meaningfully closer to the
+	// target. Going round an obstacle is fine; spending this many without any
+	// gain means the target is cut off (open water without blocks, a closed valley).
+	private int placedSinceProgress = 0;
+	private double bestDistForBudget = Double.MAX_VALUE;
+	private static final int NO_PROGRESS_CUSHIONS = 40;
+	private static final double PROGRESS_STEP = 2.0;
 	// The loaded-area edge the current route heads for (kept across re-plans).
 	private Vec3 committedEdge = null;
 	private static final long SEARCH_SLICE_NANOS = 30_000_000L;
@@ -193,8 +200,12 @@ public final class CushionTravelManager {
 				sinceProgress = 0;  // boarding a cushion counts as progress
 				clearPending();     // completed this hop; plan the next one fresh
 				if (traveling && hasTarget) {
-					committedTargetDist = Math.min(committedTargetDist,
-							horizDist(current.position(), targetX, targetZ));
+					double nowDist = horizDist(current.position(), targetX, targetZ);
+					if (nowDist < bestDistForBudget - PROGRESS_STEP) {
+						bestDistForBudget = nowDist;
+						placedSinceProgress = 0;
+					}
+					committedTargetDist = Math.min(committedTargetDist, nowDist);
 					// Loop detection: a real route boards each cell once.
 					long cell = BlockPos.containing(current.position()).asLong();
 					int n = visits.merge(cell, 1, Integer::sum);
@@ -1057,6 +1068,10 @@ public final class CushionTravelManager {
 		player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
 		rememberPlaced(plan.cushionPos());
 		placedThisTrip.add(plan.cushionPos());
+		if (hasTarget && ++placedSinceProgress > NO_PROGRESS_CUSHIONS) {
+			stop(String.format("no progress after %d cushions — the target looks cut off from here (water? carry blocks to bridge)",
+					NO_PROGRESS_CUSHIONS));
+		}
 		return true;
 	}
 
@@ -1229,6 +1244,8 @@ public final class CushionTravelManager {
 	}
 
 	private void resetTargetRouting() {
+		placedSinceProgress = 0;
+		bestDistForBudget = Double.MAX_VALUE;
 		committedEdge = null;
 		activeSearch = null;
 		searching = false;

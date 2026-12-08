@@ -79,8 +79,8 @@ public final class CushionPathfinder {
 	// Commitment: an edge near the one the current route was already heading for is
 	// this much cheaper, so two ways on of about equal cost don't make it flip-flop
 	// between them as the view changes; it only switches for a clearly better way.
-	private static final double COMMIT_BONUS = 6.0;
-	private static final double COMMIT_RADIUS = 20.0;
+	private static final double COMMIT_BONUS = 20.0;
+	private static final double COMMIT_RADIUS = 32.0;
 	// How far below a column's surface a new cushion may go (overhangs, dips); deeper
 	// is a cave or tunnel, which routes never build into.
 	private static final int MAX_UNDER_SURFACE = 4;
