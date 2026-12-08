@@ -515,14 +515,14 @@ public class FclTest implements ClientModInitializer {
 		double sx = s.sx, sz = s.sz;
 		if (s.real && s.name.endsWith("_back") && lastEnd != null) {
 			// The way back starts exactly where the trip out ended, like a player turning round.
-			server(mc, "effect clear " + p + " minecraft:water_breathing");
+			// (Water breathing while chunks settle; cleared when travel starts.)
+			server(mc, "effect give " + p + " minecraft:water_breathing infinite 0 true");
 			sx = lastEnd.x;
 			sz = lastEnd.z;
 			startY = (int) Math.ceil(lastEnd.y - 0.01);
 			log(String.format(Locale.ROOT, "  start where the trip out ended (%.1f,%.1f,%.1f)", lastEnd.x, lastEnd.y, lastEnd.z));
 		} else if (s.real) {
-			// Real world: no water breathing, so the drowning safeguard is exercised too.
-			server(mc, "effect clear " + p + " minecraft:water_breathing");
+			server(mc, "effect give " + p + " minecraft:water_breathing infinite 0 true");
 			int[] st = realStart(mc, (int) Math.floor(s.sx), (int) Math.floor(s.sz));
 			sx = st[0] + 0.5;
 			sz = st[2] + 0.5;
@@ -605,6 +605,12 @@ public class FclTest implements ClientModInitializer {
 				sb.append(String.format(Locale.ROOT, " (%.1f,%.1f,%.1f)", c.position().x, c.position().y, c.position().z));
 			}
 			log("  WARNING: " + before.size() + " cushions present before travel, expected " + expected + ":" + sb);
+		}
+		if (s.real) {
+			// Real world: no water breathing while travelling, so the drowning safeguard
+			// (and keeping the head out of water) is exercised too.
+			server(mc, "effect clear " + mc.player.getName().getString() + " minecraft:water_breathing");
+			server(mc, "effect give " + mc.player.getName().getString() + " minecraft:instant_health 1 10 true");
 		}
 		minY = maxY = mc.player.getY();
 		minHealth = mc.player.getHealth();

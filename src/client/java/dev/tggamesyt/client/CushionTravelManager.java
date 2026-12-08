@@ -119,6 +119,8 @@ public final class CushionTravelManager {
 	private CushionPathfinder.Search activeSearch = null;
 	private boolean searchCanPlace = false;
 	private boolean searching = false;
+	// The loaded-area edge the current route heads for (kept across re-plans).
+	private Vec3 committedEdge = null;
 	private static final long SEARCH_SLICE_NANOS = 30_000_000L;
 	private static final long SEARCH_TOTAL_NANOS = 1_500_000_000L;
 	// Chunks seen loaded during this trip (see CushionPathfinder.Search).
@@ -620,7 +622,7 @@ public final class CushionTravelManager {
 		if (activeSearch == null || activeSearch.start().distanceToSqr(cur) > 0.01 || searchCanPlace != canPlace) {
 			recordSeenChunks(level, cur);
 			activeSearch = new CushionPathfinder.Search(level, cur, eyeOffset, targetX, targetZ, range, blockRange,
-					canBridge, canPlace, deadEnds, placedThisTrip, seenChunks);
+					canBridge, canPlace, deadEnds, placedThisTrip, seenChunks).commitTo(committedEdge);
 			searchCanPlace = canPlace;
 		}
 		CushionPathfinder.Search search = activeSearch;
@@ -631,6 +633,7 @@ public final class CushionTravelManager {
 		searching = false;
 		activeSearch = null;
 		List<Vec3> path = search.result(true);
+		committedEdge = path != null && search.endsAtEdge() ? path.get(path.size() - 1) : null;
 		if (DEBUG) {
 			StringBuilder nodes = new StringBuilder();
 			if (path != null) {
@@ -1226,6 +1229,7 @@ public final class CushionTravelManager {
 	}
 
 	private void resetTargetRouting() {
+		committedEdge = null;
 		activeSearch = null;
 		searching = false;
 		seenChunks.clear();

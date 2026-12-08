@@ -76,6 +76,14 @@ public final class CushionPathfinder {
 	// earlier this trip: still possible (a dead end longer than render distance has
 	// to be backed out of), but not preferred over unexplored ground.
 	private static final double SEEN_EDGE_PENALTY = 15.0;
+	// Commitment: an edge near the one the current route was already heading for is
+	// this much cheaper, so two ways on of about equal cost don't make it flip-flop
+	// between them as the view changes; it only switches for a clearly better way.
+	private static final double COMMIT_BONUS = 6.0;
+	private static final double COMMIT_RADIUS = 20.0;
+	// How far below a column's surface a new cushion may go (overhangs, dips); deeper
+	// is a cave or tunnel, which routes never build into.
+	private static final int MAX_UNDER_SURFACE = 4;
 
 	/** Whether the last {@link #plan} ran out of time/expansions before finishing. */
 	public static boolean lastTruncated = false;
@@ -138,6 +146,7 @@ public final class CushionPathfinder {
 		private final Set<Long> deadEnds;
 		private final List<Vec3> placedThisTrip;
 		private final Set<Long> seenChunks;
+		private Vec3 committedGoal;
 
 		private final Map<Long, List<Double>> existingCol = new HashMap<>();
 		private final Map<Long, Node> nodes = new HashMap<>();
@@ -198,6 +207,17 @@ public final class CushionPathfinder {
 
 		public Vec3 start() {
 			return start;
+		}
+
+		/** The edge the previous route was heading for (see {@link #COMMIT_BONUS}); may be null. */
+		public Search commitTo(Vec3 goal) {
+			this.committedGoal = goal;
+			return this;
+		}
+
+		/** Whether the found route ends at the edge of the loaded area (not the target). */
+		public boolean endsAtEdge() {
+			return goal != null && horiz(goal.pos, targetX, targetZ) > ARRIVE_DIST;
 		}
 
 		public boolean finished() {
@@ -264,6 +284,9 @@ public final class CushionPathfinder {
 							term.parent = cur;
 							term.g = cur.g + H_WEIGHT * UNKNOWN_HOP_COST * d / hop
 									+ (edge == EDGE_SEEN ? SEEN_EDGE_PENALTY : 0.0);
+							if (committedGoal != null && horiz(cur.pos, committedGoal.x, committedGoal.z) <= COMMIT_RADIUS) {
+								term.g = Math.max(cur.g, term.g - COMMIT_BONUS);
+							}
 							term.f = term.g;
 							open.add(term);
 						}
@@ -586,12 +609,20 @@ public final class CushionPathfinder {
 		// Same order as CushionNav.findSurfaceInColumn (closest height first, lower on
 		// ties), but each block-level check is done once per search.
 		int base = Mth.floor(preferredY + 0.5);
+		// Stay on the surface: never build down into caves or tunnels (a spot more than
+		// a few blocks under the column's top solid/water block — leaves don't count,
+		// so the ground under trees is fine, as are overhangs and shallow dips).
+		int minY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz)
+				- MAX_UNDER_SURFACE;
 		for (int radius = 0; radius <= VERT_WINDOW; radius++) {
 			for (int sign = -1; sign <= 1; sign += 2) {
 				if (radius == 0 && sign == 1) {
 					continue;
 				}
 				int y = base + sign * radius;
+				if (y < minY) {
+					continue;
+				}
 				long k = BlockPos.asLong(bx, y, bz);
 				Boolean ok = routableMemo.get(k);
 				if (ok == null) {
@@ -605,7 +636,7 @@ public final class CushionPathfinder {
 		}
 		if (allowBridge) {
 			Vec3 bridge = CushionNav.findBridgeCellInColumn(level, bx, bz, preferredY, VERT_WINDOW, false, eyeOffset);
-			if (bridge != null) {
+			if (bridge != null && bridge.y >= minY) {
 				return new Cell(bridge, true);
 			}
 		}
