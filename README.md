@@ -68,39 +68,39 @@ Settings (`breakbehind`, `autoplace`, `showpath`, `smoothcamera`) persist in
 
 ### Pathfinding & auto-placement details
 
-* **Toward a target**, routing is a bounded **A\* search** over reachable cushion
-  spots, costed by **cushions spent**: riding a cushion that's already there costs
-  a quarter of placing a new one. So an existing line that still heads toward the
-  target is followed even when a self-built line would be geometrically shorter.
-  The search runs to the target, or — when the target is further than the loaded
-  world — to the edge of the loaded chunks, never to a made-up horizon.
+* **Toward a target**, routing is an **A\* search** over reachable cushion spots,
+  costed by **cushions spent**: riding a cushion that's already there costs a
+  quarter of placing a new one. So an existing line that still heads toward the
+  target is followed (including the way back along the line you just laid) even
+  when a self-built line would be geometrically shorter. Big searches are spread
+  over several ticks while you sit, so rough terrain doesn't freeze the game.
+* **Beyond render distance:** the search runs to the target, or to the edge of
+  the chunks your client actually has, where the rest of the way is estimated.
+  An edge leading away from the target costs more than one ahead, it sticks with
+  the way on it already chose unless another is clearly better, and an edge that
+  only leads back into ground already seen this trip is a last resort.
 * **Trees are never used.** Cushions are never placed on — or ridden across —
-  leaves, logs or vines: a canopy is a dead-end you can't step back down from
-  within cushion reach. Routes go **around or under** trees. Because this is
+  leaves, logs or vines. Routes go **around or under** trees. Because this is
   decided by block type rather than height, **climbing hills and mountains is
   free** and it goes over high ground instead of around it.
-* **Dropping below your starting height** carries a surcharge, so it bridges
-  across a dip (or rides a bridge already there) rather than diving into a valley
-  and climbing back out.
-* **No suffocation:** a spot is only used if the seated player's head would be
-  clear of suffocating blocks.
-* **No piling up:** at most 3 cushions are placed in any ~5×5 area per trip
-  (stacking vertically while climbing doesn't count). When an area is full it's
-  marked a dead end and the route is re-planned around it — so on a peninsula
-  with no way forward it backtracks to the real crossing instead of spending
-  dozens of cushions.
-* **Reusing lines:** each existing cushion is a route node at its real height
-  (slabs, paths and farmland included). When it **can't place** (auto-place off,
-  or out of cushions) it rides existing lines as far as they lead — even a line
-  that first bends away from the target, as long as it ends up closer — and only
-  stops when they genuinely run out.
-* The route is followed node-by-node and only re-planned when it's finished or
-  its next node becomes unreachable. Spots it keeps coming back to are treated as
-  dead ends; if it keeps circling anyway it stops and tells you why
-  (`/fcl status`). The route is drawn in the world (toggle with `/fcl showpath`).
-* **Known limit:** a dead end that lies beyond your render distance can't be seen
-  in advance, so it can still cost some cushions before the mod turns around.
-  Higher render distance helps.
+* **Stays on the surface:** it never builds down into caves or tunnels.
+* **No suffocation, no drowning:** a spot is only used if the seated player's head
+  is clear of suffocating blocks *and* out of water (cushions don't sit on open
+  water, so crossing a river or lake needs building blocks to bridge).
+* **No piling up:** at most 3 cushions are placed in any ~5×5 area on the same
+  level per trip (stepping up or down slopes doesn't count). The route is planned
+  around that, so on a peninsula with no way forward it backtracks to the real
+  crossing instead of spending dozens of cushions.
+* **Doesn't waste cushions:** if it keeps placing without getting closer — beyond
+  what a planned detour (round a lake, back out of a dead end) needs — it stops
+  and tells you the target looks cut off (e.g. water and no blocks to bridge).
+* **Without cushions to place** (auto-place off, or out of cushions) it rides
+  existing lines as far as they lead and only stops when they run out.
+* If the target spot itself can't hold a cushion (water, a tree) it stops right
+  next to it. The route is drawn in the world (toggle with `/fcl showpath`).
+* **Known limits:** a dead end that lies beyond your render distance can't be
+  seen in advance, so backing out of it costs cushions (higher render distance
+  helps); and ride-only travel can only use line it can see.
 * **Drowning safeguard:** travelling in survival, if the route leaves you seated
   underwater with your air almost gone and no quick way out, it drops you off the
   cushion so you can surface, and stops — it won't let you drown.
@@ -141,5 +141,8 @@ Available under the CC0 license.
 `testharness/run-tests.sh [scenario]` builds the mod, launches the real game
 headless (Xvfb), generates a flat test world, and runs pathfinding scenarios with
 and without auto-place (bent tracks, forests, icebergs, chasms, mountains, low
-ceilings…). Results land in `run/fcltest-results.txt` with a top-down screenshot
+ceilings…). `FCLTEST_WORLD=real testharness/run-tests.sh [biome]` instead runs
+trips through a normally generated world (plains, forest, dark forest, jungle,
+taiga, swamp, river, frozen ocean, mountains): out, straight back, ride-only,
+and a bridging trip for the water biomes. Results land in `run/fcltest-results.txt` with a top-down screenshot
 per scenario. See `testharness/README.md`.
