@@ -128,6 +128,8 @@ public final class CushionTravelManager {
 	private double tripStartDist = Double.NaN;
 	private double bestDistForBudget = Double.MAX_VALUE;
 	private static final int NO_PROGRESS_CUSHIONS = 40;
+	private static final int PLAN_SLACK = 20;
+	private int planAllowance = 0;
 	private static final double PROGRESS_STEP = 2.0;
 	private static final double NEAR_ENOUGH = 6.0;
 	// The loaded-area edge the current route heads for (kept across re-plans).
@@ -208,6 +210,7 @@ public final class CushionTravelManager {
 					if (nowDist < bestDistForBudget - PROGRESS_STEP) {
 						bestDistForBudget = nowDist;
 						placedSinceProgress = 0;
+						planAllowance = 0;
 					}
 					committedTargetDist = Math.min(committedTargetDist, nowDist);
 					// Loop detection: a real route boards each cell once.
@@ -689,6 +692,18 @@ public final class CushionTravelManager {
 			plannedPath = null;
 			return null;
 		}
+		// A plan that gets closer than we've ever been earns the cushions it needs
+		// (plus slack) before the waste guard can fire: a deliberate detour round a
+		// lake or back out of a long dead end is allowed; drifting between plans isn't.
+		if (horizDist(path.get(path.size() - 1), targetX, targetZ) < bestDistForBudget - PROGRESS_STEP) {
+			int toPlace = 0;
+			for (Vec3 n : path) {
+				if (CushionNav.cushionAt(level, n, MOUNT_MATCH_EPS) == null) {
+					toPlace++;
+				}
+			}
+			planAllowance = Math.max(planAllowance, placedSinceProgress + toPlace + PLAN_SLACK);
+		}
 		plannedPath = path;
 		pathCursor = 1;
 		planKnown.clear();
@@ -1092,9 +1107,9 @@ public final class CushionTravelManager {
 		player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
 		rememberPlaced(plan.cushionPos());
 		placedThisTrip.add(plan.cushionPos());
-		if (hasTarget && ++placedSinceProgress > NO_PROGRESS_CUSHIONS) {
+		if (hasTarget && ++placedSinceProgress > Math.max(NO_PROGRESS_CUSHIONS, planAllowance)) {
 			stop(String.format("no progress after %d cushions — the target looks cut off from here (water? carry blocks to bridge)",
-					NO_PROGRESS_CUSHIONS));
+					placedSinceProgress - 1));
 		}
 		return true;
 	}
@@ -1270,6 +1285,7 @@ public final class CushionTravelManager {
 	private void resetTargetRouting() {
 		tripStartDist = Double.NaN;
 		placedSinceProgress = 0;
+		planAllowance = 0;
 		bestDistForBudget = Double.MAX_VALUE;
 		committedEdge = null;
 		activeSearch = null;
